@@ -132,59 +132,12 @@ spec:
       nodePort: 30333
 
 ---
-# ===== 前端 Deployment =====
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: z-vector-frontend
-  namespace: z-vector
-  labels:
-    app.kubernetes.io/name: z-vector-frontend
-    app.kubernetes.io/part-of: z-vector
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: z-vector-frontend
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: z-vector-frontend
-        app.kubernetes.io/part-of: z-vector
-    spec:
-      containers:
-        - name: z-vector-frontend
-          image: z-vector-frontend:20261112-76ed90f
-          imagePullPolicy: Never
-          ports:
-            - name: http
-              containerPort: 80
-          env:
-            # nginx entrypoint 会 envsubst 这个变量进 nginx.conf.template。
-            # 与后端 Service 同 namespace，按服务名走。
-            - name: ZVECTOR_API_UPSTREAM
-              value: z-vector-server:6333
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 15
-            periodSeconds: 30
-          resources:
-            requests:
-              cpu: 50m
-              memory: 64Mi
-            limits:
-              cpu: 200m
-              memory: 256Mi
-
----
+# ===== 前端 = 平台统一 nginx（z-web-nginx）=====
+# 2026-12-05：前端不再有自己的 Deployment —— 全平台静态资源只由 z-opc 命名空间的
+# z-web-nginx 出（见 z-opc 仓 deploy/z-web/）。本仓只保留一个 Service 别名，
+# 让集群内既有用法（http://z-vector-frontend.z-vector.svc.cluster.local/）不用改。
+#
+# ⚠ Service 的 type 不可变：ClusterIP → ExternalName 必须删了重建（切流时做过一次）。
 apiVersion: v1
 kind: Service
 metadata:
@@ -193,11 +146,9 @@ metadata:
   labels:
     app.kubernetes.io/name: z-vector-frontend
 spec:
-  selector:
-    app.kubernetes.io/name: z-vector-frontend
+  type: ExternalName
+  externalName: z-web-nginx.z-opc.svc.cluster.local
   ports:
     - name: http
       port: 80
-      targetPort: http
-  # NodePort：与 docker 版 6333/3000 并存不撞车（用户拍板：新旧并存）
-  type: NodePort
+      targetPort: 80
