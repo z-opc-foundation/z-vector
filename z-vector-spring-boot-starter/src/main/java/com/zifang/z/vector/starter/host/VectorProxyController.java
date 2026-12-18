@@ -1,5 +1,6 @@
 package com.zifang.z.vector.starter.host;
 
+import com.zifang.util.core.io.IOUtil;
 import com.zifang.util.json.JsonUtil;
 import com.zifang.z.meta.api.annotation.BizApi;
 import jakarta.servlet.http.HttpServletRequest;
@@ -154,15 +155,7 @@ public class VectorProxyController {
     }
 
     private static byte[] readLimited(InputStream in, int max) throws java.io.IOException {
-        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
-        byte[] chunk = new byte[8192];
-        int n, total = 0;
-        while ((n = in.read(chunk)) > 0) {
-            total += n;
-            if (total > max) throw new java.io.IOException("body exceeds " + max + " bytes");
-            buf.write(chunk, 0, n);
-        }
-        return buf.toByteArray();
+        return IOUtil.readBytesLimited(in, max);
     }
 
     private Map<String, Object> err(String msg, String path) {
