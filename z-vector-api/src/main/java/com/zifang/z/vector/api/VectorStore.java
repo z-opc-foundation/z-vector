@@ -12,6 +12,7 @@ import java.util.Map;
  *   <li>向量点 CRUD（upsert/get/delete/count）</li>
  *   <li>ANN 搜索（topK + 范围搜索 + payload 过滤）</li>
  *   <li>索引管理（构建/切换/查询）</li>
+ *   <li>混合检索（向量 + BM25 全文，RRF / 加权融合）与量化扫描（可选接入）</li>
  *   <li>持久化（flush/snapshot）</li>
  * </ul>
  * <p>
@@ -172,6 +173,86 @@ public interface VectorStore extends AutoCloseable {
 
     /** 获取当前索引类型 */
     IndexType getIndexType(String collectionName);
+
+    // ==================== 全文检索 / 混合检索 / 量化 ====================
+
+    /**
+     * 为集合开启全文检索（BM25）：把每个点 payload 中 {@code payloadField} 字段的文本
+     * 建成倒排索引。开启时存量点立即回填；之后的 upsert / delete 由实现负责同步索引。
+     * <p>
+     * 集合必须已存在；重复开启 = 重建索引。字段值为 null 的点不入索引
+     * （若该点此前已入索引则摘除）。
+     */
+    default void enableFullTextSearch(String collectionName, String payloadField) {
+        throw new UnsupportedOperationException(
+                "enableFullTextSearch is not supported by " + getClass().getSimpleName());
+    }
+
+    /**
+     * 集合的全文检索是否已开启（实现不支持全文检索时恒为 false）
+     */
+    default boolean isFullTextSearchEnabled(String collectionName) {
+        return false;
+    }
+
+    /**
+     * 混合检索 — 向量通道 + 全文（BM25）通道按 RRF（Reciprocal Rank Fusion）融合。
+     * <p>
+     * 融合只看各通道内的<b>名次</b>，不看绝对分数；两个权重决定通道之间的相对重要性
+     * （权重 ≤ 0 的通道不参与）。融合分数注入返回 payload 的 {@code _rrf_score}，
+     * 原始分数取两通道中较小者。
+     *
+     * @param queryVector  向量通道查询向量（维度须与集合一致）
+     * @param queryText    全文通道查询文本（非空）
+     * @param topK         融合后返回数量
+     * @param filter       可选 payload 过滤（<b>两个通道</b>都会套用）
+     */
+    default List<SearchResult> hybridSearch(String collectionName, float[] queryVector, String queryText,
+                                            int topK, Filter filter,
+                                            double vectorWeight, double textWeight) {
+        throw new UnsupportedOperationException(
+                "hybridSearch is not supported by " + getClass().getSimpleName());
+    }
+
+    /**
+     * 混合检索 — 加权融合（Convex Combination）版本，参数语义同
+     * {@link #hybridSearch}；融合分数注入 payload 的 {@code _weighted_score}。
+     */
+    default List<SearchResult> hybridSearchWeighted(String collectionName, float[] queryVector, String queryText,
+                                                    int topK, Filter filter,
+                                                    double vectorWeight, double textWeight) {
+        throw new UnsupportedOperationException(
+                "hybridSearchWeighted is not supported by " + getClass().getSimpleName());
+    }
+
+    /**
+     * 设定 {@link #createCollection(String, int, DistanceMetric)} 那一支在未显式指定时
+     * 采用的默认量化方式；{@code null} = 不量化。只影响 3 参那一支，语义与
+     * {@link #setDefaultIndex} 对齐。
+     */
+    default void setDefaultQuantization(QuantizationType type) {
+        throw new UnsupportedOperationException(
+                "setDefaultQuantization is not supported by " + getClass().getSimpleName());
+    }
+
+    /**
+     * 集合当前的量化方式。集合不存在返回 {@code null}；存在但未配置量化返回
+     * {@link QuantizationType#NONE}（实现不支持量化时也返回 {@code null}）。
+     */
+    default QuantizationType getQuantization(String collectionName) {
+        return null;
+    }
+
+    /**
+     * 量化扫描 — 查询向量保持 FP32，对每个存储向量做「量化 → 反量化」得到重构向量后
+     * 按集合的度量算精确距离、排序、截 topK。这是量化检索的保守形态（存储省、精度小损、
+     * 无 ANN 索引加速）；filter 作用在原始 payload 上。
+     */
+    default List<SearchResult> searchQuantized(String collectionName, float[] queryVector,
+                                               int topK, Filter filter) {
+        throw new UnsupportedOperationException(
+                "searchQuantized is not supported by " + getClass().getSimpleName());
+    }
 
     // ==================== 持久化 ====================
 

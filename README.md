@@ -45,6 +45,10 @@
 | 独立 server | `server/VectorServerApplication`（全仓**唯一**一处 `public static void main`） | 4 条扁平路由 + 环境变量旋钮 |
 | Spring Boot 装配 | `starter/ZVectorAutoConfiguration` + `ZVectorProperties` + `META-INF/spring/...AutoConfiguration.imports` | 配置前缀只有一个：`zvector` |
 | OpenAPI 3.0.3 文本规范 | `protocol/ProtocolSpec` + `protocol/OpenApiSpec#generateSpec()` / `#getApiDocs()` | 生成 YAML / Map；**没有任何端点服务这份文档**（`OpenApiSpecRoutingTest` 只拿它核对路由表） |
+| 混合检索（RRF + Weighted） | `api/VectorStore#hybridSearch / #hybridSearchWeighted` + `core/search/HybridSearch`，`InMemoryVectorStore` 实现 | 向量通道重召回 `max(3×topK, topK)` + BM25 文本通道（两通道套同一 `Filter`），融合分数注入 payload `_rrf_score` / `_weighted_score`，权重 ≤ 0 的通道不参与；`HybridSearchStorePathTest` 实测等权时向量通道主导、文本权重 10 时 BM25 短文档翻盘 |
+| 全文检索 FTS / BM25 | `api/VectorStore#enableFullTextSearch(collection, payloadField)`，`InMemoryVectorStore` 维护 `FTSIndex` | 开启即回填存量点（游标分页遍历），upsert / delete 实时同步索引，字段置 null 即退索引；`HybridSearchStorePathTest` |
+| 量化压缩（FP16 / INT8 / PQ） | `api/VectorStore#setDefaultQuantization / #getQuantization / #searchQuantized` + `core/quantizer` | 默认量化只吃 3 参 `createCollection`（与 `setDefaultIndex` 同语义）；量化扫描 = 查询 FP32 对「量化→反量化」重构向量按集合度量算精确距离，Int8 / PQ 首查惰性训练；`QuantizedSearchPathTest` 实测 FP16 / INT8 与精确检索 top-1 一致 |
+| 多租户 Namespace | `api/namespace/NamespacedVectorStore`（门面）+ `Namespace` / `NamespaceManager` | 绑定 `(namespace, userId)`：ADMIN 隐含 READ/WRITE，WRITE 管 upsert/delete/buildIndex/flush，ADMIN 管建删集合与全局开关；他方集合按不存在处理（`getCollection` 返 null / `deleteCollection` 返 false / 其余抛 `VectorException`）；createCollection 自动挂 namespace（配额超限回滚已建集合）；`NamespacedVectorStoreTest` |
 
 ### ❌ 未接入 / 只有类、没有可达路径（旧 README 当成"已实现"的那一批）
 
@@ -52,10 +56,7 @@
 |--------|----------|
 | **Milvus gRPC 服务** | `z-vector-grpc-server` 里 **零 gRPC 依赖**：模块 POM 只引 api / core / jackson / slf4j，`z-vector-protocol` 是 `test` scope。`VectorServiceGrpc` 是 protobuf **风格**的 Builder POJO 门面（`getOrCreateStore` 甚至按集合名各 new 一个 `InMemoryVectorStore`），生产代码零调用方；仓内**没有任何 `.proto` 文件**，也没有进程监听 gRPC 端口。根 POM 的 `grpc.version=1.65.1` / `protobuf.version=3.25.5` 只活在 `dependencyManagement` 里，没有模块声明它们 |
 | **DiskANN 磁盘索引** | `core/index/DiskAnnIndex` + `DiskAnnIndexTest` 在树上，但它**不 `implements Index`**，`IndexType` 与 `IndexFactory` 也没有对应档位 ⇒ 无论 API 还是 REST 都建不出这种索引 |
-| **量化压缩（FP16 / INT8 / PQ / BINARY）** | `core/quantizer/*` 五个类 + `api/QuantizationType` 枚举齐全，但量化器没有进 `Collection` / `VectorStore` / REST 任何一条路径：`VectorCollection` 上没有 `setQuantization`，`QuantizerFactory` 只被 `QuantizerTest` 引用。唯一真实用到聚类的是 `IvfIndex` → `KMeansAdapter` → z-util-ml 的 KMeans |
-| **混合检索（RRF + Weighted）** | `core/search/HybridSearch` 只被 `HybridSearchTest` 引用；`store.hybridSearch(...)`、`SearchRequest.builder()`、`HybridConfig.rrf(...)` 这些 API **在仓库里不存在** |
-| **全文检索 FTS / BM25 / 中文分词** | `core/fts/{FTSIndex,BM25Scorer,SimpleTokenizer,JiebaTokenizer,TextAnalyzer}` 存在，但除自身测试外无人调用：`createCollection` 没有 `enableFullTextSearch` 这一档，REST 也没有文本查询入口 |
-| **多租户 Namespace** | `api/namespace/{Namespace,NamespaceManager}`（权限位掩码 + 配额）只被 `NamespaceTest` 引用；`VectorStore` 每个方法签名里都没有 namespace 参数 |
+| **量化压缩（FP16 / INT8 / PQ / BINARY）/ 混合检索（RRF + Weighted）/ 全文检索 FTS / 多租户 Namespace** | **2026-12-20 已接线进公共路径**（见能力清单四行：量化 / 混合 / FTS / Namespace）。当时的实测结论（量化器只被 `QuantizerTest` 引用、`store.hybridSearch(...)` 不存在、FTS 无人调用、namespace 无参数）全部成立，本轮把它变成不成立。诚实边界仍在：这四样 `PersistentVectorStore` 与 REST / gRPC 都**没有**接（`VectorStore` 接口上除 `getQuantization` / `isFullTextSearchEnabled` 返缺省值外，default 一律抛 `UnsupportedOperationException`；REST 无文本查询与量化入口）；BINARY 量化器仍未接线，JiebaTokenizer 仍只有 SimpleTokenizer 在用 |
 | **集群模式（"基于 etcd 的元数据协调 + shard 分片"）** | `storage/distributed/ClusterManager` 是一个纯 `ConcurrentHashMap` 记账对象：仓内 grep 不到 etcd / zookeeper / socket / HTTP 客户端，只有 `ClusterManagerTest` 用它。全仓没有网络通信实现 |
 | **REST 的 scroll / delete-by-filter** | `QdrantRestServer` 路由表里没有这两条（`scroll`、`points/delete` 无命中）；`/collections/{name}/points` 只认 `PUT`（upsert） |
 | **可视化控制台 / 前端** | `_frontend/` 阶段一（feature001）已接入：React 19 + Vite 6 + AntD 6，分开发部署（vite dev proxy → :6333），文档与快速开始见 [_frontend/README.md](_frontend/README.md)。一体化部署（server 自托管 dist）作阶段二 backlog |
@@ -423,20 +424,29 @@ mvn -pl z-vector-storage -am test    # 单模块（务必带 -am）
 
 | 模块 | 测试类 | `@Test` 数 | 主要覆盖 |
 |------|--------|-----------|----------|
-| z-vector-api | 4 | 30 | Filter 表达式、枚举、POJO、Namespace |
-| z-vector-core | 21 | 170 | 4 种距离、Flat/HNSW/IVF、HNSW 图形状与持久化、PayloadIndex 快路径、量化器、DiskAnnIndex、FTS、HybridSearch、KMeansAdapter |
+| z-vector-api | 5 | 35 | Filter 表达式、枚举、POJO、Namespace、**NamespacedVectorStore（权限 / 隔离 / 配额回滚）** |
+| z-vector-core | 23 | 182 | 4 种距离、Flat/HNSW/IVF、HNSW 图形状与持久化、PayloadIndex 快路径、量化器、DiskAnnIndex、FTS、HybridSearch、KMeansAdapter、**混合检索公共路径、量化扫描公共路径** |
 | z-vector-storage | 26 | 185 | WAL（group commit / rotate / 崩溃恢复）、PageStore / BufferPool / Bloom、PageSnapshot / PointPageCodec、mmap 生命周期、PersistentVectorStore、StorageEngine、**崩溃恢复一致性套件（kill -9 三时点 × 三口径）**、**WAL 落盘模式契约（默认 sync / 显式 async / 拼错即失败）**、**WAL 模式写吞吐对照基准（before / after）** |
 | z-vector-protocol | 1 | 6 | ProtocolSpec / OpenAPI 生成 |
 | z-vector-grpc-server | 7 | 40 | `QdrantRestServerTest`、`QdrantRestFilterContractTest`、`QdrantRestIndexContractTest`、`QdrantRestServerPortLifecycleTest`、`OpenApiSpecRoutingTest` |
 | z-vector-spring-boot-starter | 5 | 26 | 自动装配 + REST 生命周期 + **`zvector.wal.*` 兑现契约（默认值 / 拼错即失败 / 显式配了却兑现不了就拒绝启动）** |
 | z-vector-server | 6 | 49 | 独立 server 索引契约 + POM 版本契约（P1/P2/P3/P5） |
-| **合计** | **70** | **506** | |
+| **合计** | **73** | **523** | |
 
 > 件数一栏 2026-10-22 重新实测（`find <module>/src/test -name '*Test.java'` +
 > `grep -rho '@Test' <module>/src/test`）。此前几行读数偏旧（grpc-server / starter / server 三行），
 > 本次一并对齐；同日补 WAL 落盘模式契约两道尺后（storage 24→25 类 / 177→183 条，
 > starter 4→5 类 / 20→26 条）再次实测；同日再补「混合写操作持久性探针 + WAL 模式写吞吐基准」
 > （storage 25→26 类 / 183→185 条，合计 69→70 类 / 504→506 条）。
+>
+> 2026-12-20 接线轮（hybrid / FTS / 量化 / Namespace 进公共路径）再实测：api 4→5 类 / 30→35 条，
+> core 21→23 类 / 170→182 条，合计 70→73 类 / 506→523 条。同轮跑了全量 `mvn -B clean test`：
+> api 35 / core 185 / storage 185 / protocol 6 / grpc-server 40 全绿，**starter 的
+> `ZVectorConfigContractTest`（4E+1F）与 `ZVectorWalModeContractTest`（3F）共 8 条是既有环境红** ——
+> 根因 `BindException: 6334`（本机常驻 aio 宿主内嵌的 z-vector REST 已监听 6334，
+> `qdrantRestServerLifecycle` 起不来连坐 context），干净树 `7c5fd15` 基线（git worktree）复跑
+> 同样 8 条红、失败形态逐条一致 ⇒ 与本轮改动无关；server 模块因反应堆断在 starter 未能顺跑，
+> 已用 `mvn -pl z-vector-server -am test` 单独补验（49 条全绿）。
 > **仍只报件数、不声明通过数** —— 通过数要看 CI 跑批的日志。
 
 注意 `VectorServiceGrpc` **一条测试都没有**（旧 README 记的 `VectorServiceGrpcTest 7 条` 已不在树上），

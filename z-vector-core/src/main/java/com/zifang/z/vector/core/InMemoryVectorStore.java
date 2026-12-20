@@ -3,12 +3,22 @@ package com.zifang.z.vector.core;
 import com.zifang.z.vector.api.DistanceMetric;
 import com.zifang.z.vector.api.Filter;
 import com.zifang.z.vector.api.IndexType;
+import com.zifang.z.vector.api.QuantizationType;
 import com.zifang.z.vector.api.SearchResult;
 import com.zifang.z.vector.api.VectorCollection;
 import com.zifang.z.vector.api.VectorException;
 import com.zifang.z.vector.api.VectorPoint;
 import com.zifang.z.vector.api.VectorStore;
 import com.zifang.z.vector.core.collection.Collection;
+import com.zifang.z.vector.core.distance.Distance;
+import com.zifang.z.vector.core.distance.DistanceFactory;
+import com.zifang.z.vector.core.fts.FTSIndex;
+import com.zifang.z.vector.core.fts.FTSResult;
+import com.zifang.z.vector.core.quantizer.Int8Quantizer;
+import com.zifang.z.vector.core.quantizer.ProductQuantizer;
+import com.zifang.z.vector.core.quantizer.Quantizer;
+import com.zifang.z.vector.core.quantizer.QuantizerFactory;
+import com.zifang.z.vector.core.search.HybridSearch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -56,6 +66,14 @@ public class InMemoryVectorStore implements VectorStore {
     /** 3 参 createCollection 未显式指定索引时采用；null = 不覆盖，走 FLAT */
     private volatile IndexType defaultIndexType;
     private volatile Map<String, Object> defaultIndexParams = Collections.emptyMap();
+    /** 3 参 createCollection 未显式指定时采用的默认量化；null = 不量化 */
+    private volatile QuantizationType defaultQuantization;
+    /** 全文检索：集合名 → 倒排索引 / 入索引的 payload 字段 */
+    private final ConcurrentHashMap<String, FTSIndex> ftsIndexes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> ftsFields = new ConcurrentHashMap<>();
+    /** 量化：集合名 → 量化类型 / 对应的 quantizer（6 参 createCollection 不吃默认量化） */
+    private final ConcurrentHashMap<String, QuantizationType> quantTypes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Quantizer> quantizers = new ConcurrentHashMap<>();
 
     public InMemoryVectorStore() {
         LOG.info("InMemoryVectorStore created");
@@ -70,6 +88,11 @@ public class InMemoryVectorStore implements VectorStore {
             createCollection(name, dimension, metric, IndexType.FLAT, null, null);
         } else {
             createCollection(name, dimension, metric, preset, defaultIndexParams, null);
+        }
+        QuantizationType quant = defaultQuantization;
+        if (quant != null && quant != QuantizationType.NONE) {
+            quantTypes.put(name, quant);
+            quantizers.put(name, QuantizerFactory.create(quant, dimension));
         }
     }
 
@@ -116,6 +139,10 @@ public class InMemoryVectorStore implements VectorStore {
     public boolean deleteCollection(String name) {
         Collection removed = collections.remove(name);
         if (removed != null) {
+            ftsIndexes.remove(name);
+            ftsFields.remove(name);
+            quantTypes.remove(name);
+            quantizers.remove(name);
             LOG.info("Deleted collection: {}", name);
             return true;
         }
@@ -136,12 +163,18 @@ public class InMemoryVectorStore implements VectorStore {
 
     @Override
     public void upsert(String collectionName, VectorPoint point) {
-        requireCollection(collectionName).upsert(point);
+        Collection coll = requireCollection(collectionName);
+        coll.upsert(point);
+        syncFts(collectionName, point);
     }
 
     @Override
     public void upsertBatch(String collectionName, List<VectorPoint> points) {
-        requireCollection(collectionName).upsertBatch(points);
+        Collection coll = requireCollection(collectionName);
+        coll.upsertBatch(points);
+        for (VectorPoint point : points) {
+            syncFts(collectionName, point);
+        }
     }
 
     @Override
@@ -151,12 +184,25 @@ public class InMemoryVectorStore implements VectorStore {
 
     @Override
     public boolean deletePoint(String collectionName, String id) {
-        return requireCollection(collectionName).delete(id);
+        boolean removed = requireCollection(collectionName).delete(id);
+        if (removed) {
+            FTSIndex index = ftsIndexes.get(collectionName);
+            if (index != null) {
+                index.removeDocument(id);
+            }
+        }
+        return removed;
     }
 
     @Override
     public void deletePoints(String collectionName, List<String> ids) {
         requireCollection(collectionName).deleteBatch(ids);
+        FTSIndex index = ftsIndexes.get(collectionName);
+        if (index != null) {
+            for (String id : ids) {
+                index.removeDocument(id);
+            }
+        }
     }
 
     @Override
@@ -204,6 +250,88 @@ public class InMemoryVectorStore implements VectorStore {
         return coll == null ? null : coll.getIndexType();
     }
 
+    // ==================== 全文检索 / 混合检索 / 量化 ====================
+
+    @Override
+    public void enableFullTextSearch(String collectionName, String payloadField) {
+        Collection coll = requireCollection(collectionName);
+        if (payloadField == null || payloadField.trim().isEmpty()) {
+            throw new VectorException("payloadField must not be empty");
+        }
+        FTSIndex index = new FTSIndex();
+        for (VectorPoint point : allPoints(coll)) {
+            indexDocument(index, point, payloadField);
+        }
+        ftsIndexes.put(collectionName, index);
+        ftsFields.put(collectionName, payloadField);
+        LOG.info("Full-text search enabled for collection {} on payload field {} ({} points indexed)",
+                collectionName, payloadField, coll.count());
+    }
+
+    @Override
+    public boolean isFullTextSearchEnabled(String collectionName) {
+        return ftsIndexes.containsKey(collectionName);
+    }
+
+    @Override
+    public List<SearchResult> hybridSearch(String collectionName, float[] queryVector, String queryText,
+                                           int topK, Filter filter, double vectorWeight, double textWeight) {
+        return hybridSearchWith(collectionName, queryVector, queryText, topK, filter,
+                vectorWeight, textWeight, false);
+    }
+
+    @Override
+    public List<SearchResult> hybridSearchWeighted(String collectionName, float[] queryVector, String queryText,
+                                                   int topK, Filter filter,
+                                                   double vectorWeight, double textWeight) {
+        return hybridSearchWith(collectionName, queryVector, queryText, topK, filter,
+                vectorWeight, textWeight, true);
+    }
+
+    @Override
+    public void setDefaultQuantization(QuantizationType type) {
+        defaultQuantization = type;
+    }
+
+    @Override
+    public QuantizationType getQuantization(String collectionName) {
+        if (!collections.containsKey(collectionName)) {
+            return null;
+        }
+        QuantizationType type = quantTypes.get(collectionName);
+        return type == null ? QuantizationType.NONE : type;
+    }
+
+    @Override
+    public List<SearchResult> searchQuantized(String collectionName, float[] queryVector,
+                                              int topK, Filter filter) {
+        Collection coll = requireCollection(collectionName);
+        Quantizer quantizer = quantizers.get(collectionName);
+        if (quantizer == null) {
+            throw new VectorException("Quantization is not enabled for collection: " + collectionName
+                    + " (set via setDefaultQuantization before the 3-arg createCollection)");
+        }
+        int dimension = coll.getSchema().getDimension();
+        if (queryVector == null || queryVector.length != dimension) {
+            throw new VectorException("Query vector dimension mismatch: expected " + dimension
+                    + ", got " + (queryVector == null ? "null" : queryVector.length));
+        }
+        List<VectorPoint> points = allPoints(coll);
+        ensureTrained(quantizer, points);
+        Distance distance = DistanceFactory.create(coll.getSchema().getMetric());
+        List<SearchResult> all = new ArrayList<>(points.size());
+        for (VectorPoint point : points) {
+            Map<String, Object> payload = point.getPayload();
+            if (filter != null && !filter.evaluate(payload)) {
+                continue;
+            }
+            float[] reconstructed = quantizer.decode(quantizer.encode(point.vectorRef()));
+            all.add(new SearchResult(point.getId(), distance.compute(queryVector, reconstructed), payload));
+        }
+        Collections.sort(all, (a, b) -> Float.compare(a.getScore(), b.getScore()));
+        return all.size() <= topK ? all : new ArrayList<>(all.subList(0, topK));
+    }
+
     // ==================== 持久化 ====================
 
     @Override
@@ -244,5 +372,116 @@ public class InMemoryVectorStore implements VectorStore {
         if (closed.get()) {
             throw new VectorException("VectorStore is closed");
         }
+    }
+
+    private void syncFts(String collectionName, VectorPoint point) {
+        FTSIndex index = ftsIndexes.get(collectionName);
+        if (index == null) {
+            return;
+        }
+        indexDocument(index, point, ftsFields.get(collectionName));
+    }
+
+    private void indexDocument(FTSIndex index, VectorPoint point, String field) {
+        Map<String, Object> payload = point.getPayload();
+        if (payload == null) {
+            return;
+        }
+        Object value = payload.get(field);
+        if (value == null) {
+            index.removeDocument(point.getId());
+        } else {
+            index.addDocument(point.getId(), String.valueOf(value));
+        }
+    }
+
+    private List<SearchResult> hybridSearchWith(String collectionName, float[] queryVector, String queryText,
+                                                int topK, Filter filter, double vectorWeight, double textWeight,
+                                                boolean weighted) {
+        Collection coll = requireCollection(collectionName);
+        FTSIndex fts = ftsIndexes.get(collectionName);
+        if (fts == null) {
+            throw new VectorException("Full-text search is not enabled for collection: " + collectionName
+                    + " (call enableFullTextSearch first)");
+        }
+        if (queryText == null || queryText.trim().isEmpty()) {
+            throw new VectorException("queryText must not be empty");
+        }
+        if (vectorWeight <= 0 && textWeight <= 0) {
+            throw new VectorException("vectorWeight and textWeight must not both be <= 0");
+        }
+        int fetch = Math.max(topK * 3, topK);
+        List<HybridSearch.SearchChannel> channels = new ArrayList<>(2);
+        if (vectorWeight > 0) {
+            channels.add(new HybridSearch.SearchChannel(
+                    coll.search(queryVector, fetch, filter), vectorWeight));
+        }
+        if (textWeight > 0) {
+            channels.add(new HybridSearch.SearchChannel(
+                    textChannel(coll, fts, queryText, fetch, filter), textWeight));
+        }
+        return weighted
+                ? HybridSearch.weightedFuse(channels, topK)
+                : HybridSearch.rrfFuse(channels, topK);
+    }
+
+    /** BM25 命中转 SearchResult：按 id 回表、套同一 filter，分数沿用 BM25（融合只看名次） */
+    private List<SearchResult> textChannel(Collection coll, FTSIndex fts, String queryText,
+                                           int fetch, Filter filter) {
+        List<SearchResult> out = new ArrayList<>();
+        for (FTSResult hit : fts.search(queryText, fetch)) {
+            VectorPoint point = coll.getPoint(hit.getDocId());
+            if (point == null) {
+                continue;
+            }
+            if (filter != null && !filter.evaluate(point.getPayload())) {
+                continue;
+            }
+            out.add(new SearchResult(point.getId(), (float) hit.getScore(), point.getPayload()));
+        }
+        return out;
+    }
+
+    /** 游标遍历拿全量点（FTS 回填 / 量化扫描用；内存版点量 ≤ 百万级，分页大小 1000） */
+    private List<VectorPoint> allPoints(Collection coll) {
+        List<VectorPoint> out = new ArrayList<>();
+        String offsetId = null;
+        while (true) {
+            List<VectorPoint> page = coll.scroll(1000, offsetId, null);
+            if (page.isEmpty()) {
+                break;
+            }
+            out.addAll(page);
+            offsetId = page.get(page.size() - 1).getId();
+            if (page.size() < 1000) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    /** Int8 / PQ 首次检索时从存量点惰性训练；FP16 等其余类型无需训练（isTrained 只在实现上） */
+    private void ensureTrained(Quantizer quantizer, List<VectorPoint> points) {
+        if (quantizer instanceof Int8Quantizer) {
+            Int8Quantizer q = (Int8Quantizer) quantizer;
+            if (!q.isTrained()) {
+                q.train(vectorsOf(points));
+                LOG.info("Quantizer INT8 trained on {} points", points.size());
+            }
+        } else if (quantizer instanceof ProductQuantizer) {
+            ProductQuantizer q = (ProductQuantizer) quantizer;
+            if (!q.isTrained()) {
+                q.train(vectorsOf(points), 10);
+                LOG.info("Quantizer PQ trained on {} points", points.size());
+            }
+        }
+    }
+
+    private static List<float[]> vectorsOf(List<VectorPoint> points) {
+        List<float[]> vectors = new ArrayList<>(points.size());
+        for (VectorPoint point : points) {
+            vectors.add(point.vectorRef());
+        }
+        return vectors;
     }
 }
