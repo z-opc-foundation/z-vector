@@ -8,7 +8,8 @@
 #     · 已跟踪文件的修改照常提交（不受影响）。
 set -euo pipefail
 
-cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
 repo="$(basename "$PWD")"
 msg="${1:-chore($repo): sync $(date '+%Y-%m-%d %H:%M')}"
 
