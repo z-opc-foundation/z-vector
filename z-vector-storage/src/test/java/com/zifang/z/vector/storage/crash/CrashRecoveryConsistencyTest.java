@@ -833,10 +833,4 @@ class CrashRecoveryConsistencyTest {
     static Path reportDir() {
         return Paths.get(System.getProperty("crash.report.dir", "target/crash-consistency"));
     }
-
-    @SuppressWarnings("unused")
-    private static void unusedGuard() {
-        assertNotNull(reportDir());
-        assertFalse(false);
-    }
 }
