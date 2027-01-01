@@ -68,7 +68,7 @@
 
 ```
 z-vector/
-├── pom.xml                          # 聚合 POM：parent=z-boot-parent:1.2.4，<revision> 单源，flatten 常开
+├── pom.xml                          # 聚合 POM：parent=z-boot-parent:1.2.6，<revision> 单源，flatten 常开
 ├── Dockerfile                       # 仓根多阶段镜像（当前打不出可运行件，见「部署」）
 ├── LICENSE                          # MIT
 ├── z-vector-api/                    # 抽象层：VectorStore / VectorPoint / SearchResult / VectorCollection /
