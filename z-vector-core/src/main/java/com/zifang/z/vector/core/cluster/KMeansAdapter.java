@@ -1,8 +1,8 @@
 package com.zifang.z.vector.core.cluster;
 
 import com.zifang.util.ml.clustering.KMeans;
-import com.zifang.util.numpy.DType;
-import com.zifang.util.numpy.NdArray;
+import com.zifang.util.math.array.DType;
+import com.zifang.util.math.array.NdArray;
 
 import java.util.List;
 

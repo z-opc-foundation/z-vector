@@ -130,17 +130,27 @@
             <dependency>
                 <groupId>io.github.yuku123</groupId>
                 <artifactId>z-util-core</artifactId>
-                <version>1.2.14</version>
+                <version>1.2.23</version>
             </dependency>
             <dependency>
                 <groupId>io.github.yuku123</groupId>
                 <artifactId>z-util-parser-json</artifactId>
-                <version>1.2.14</version>
+                <version>1.2.23</version>
             </dependency>
             <dependency>
                 <groupId>io.github.yuku123</groupId>
                 <artifactId>z-util-dsl-kernel</artifactId>
-                <version>1.2.14</version>
+                <version>1.2.23</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.yuku123</groupId>
+                <artifactId>z-util-math</artifactId>
+                <version>1.2.23</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.yuku123</groupId>
+                <artifactId>z-util-ml</artifactId>
+                <version>1.2.23</version>
             </dependency>
             <!-- 本仓自家 8 个模块各钉一条 ${project.version}（含聚合 pom 自己那一格）。
                  这一格不是装饰：继承来的 DM 会改写**传递依赖**的版本，而 fleet 里 z-vector 那一格
@@ -198,7 +208,7 @@
                  ${netty.version}/${jackson.version} 属性一并删除：父链的 io.netty:netty-bom
                  （4.1.138.Final）与 com.fasterxml.jackson:jackson-bom（2.18.6）面值相同，
                  改由父链下发；实测迁移后 dependency:tree 的 6 件 jackson 版本一件没动。
-                 z-util-core/math/ml 三条同理删除，由 fleet 的 ${z-util.version}=1.0.13 下发。 -->
+                 z-util-core/math/ml 三条 2027-01-02 随 math 能力分包抬到 1.2.23（由本仓 DM 显式钉住）。 -->
 
             <!-- gRPC / Protobuf / slf4j / junit：留着自钉，理由见上面 properties 里逐条实测的注释
                  （grpc 父链 0 条；protobuf-java-util 父链无条目；slf4j/junit 父链面值更低）。
